@@ -229,7 +229,7 @@ struct PanelView: View {
             if hasData { chrome }
         }
         .padding(12)
-        .frame(width: 260)
+        .frame(width: 284)
     }
 
     private var chrome: some View {
@@ -300,7 +300,7 @@ struct ListenerRow: View {
                 .foregroundStyle(listener.isLeftover ? .orange : .primary)
                 .frame(width: 46, alignment: .leading)
             Text(listener.label).foregroundStyle(.secondary).truncationMode(.middle).layoutPriority(1)
-            if let suffix { Text(suffix).foregroundStyle(.secondary).opacity(0.7) }
+            if let suffix { Text(suffix).foregroundStyle(.secondary).opacity(0.7).layoutPriority(sharesPort ? 2 : 0) }
             Spacer(minLength: 0)
         }
         .lineLimit(1)
