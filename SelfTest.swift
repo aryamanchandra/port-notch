@@ -30,6 +30,21 @@ func printScan() -> Never {
     exit(0)
 }
 
+/// `PortNotch --demo`: made-up servers for screenshots. Nothing is scanned or stopped.
+let isDemo = CommandLine.arguments.contains("--demo")
+let demoSnapshot: Snapshot = {
+    func item(_ port: Int, _ project: String, _ name: String, docker: Bool = false, leftover: Bool = false) -> Listener {
+        Listener(target: .container(Container(id: "\(port)", socket: "")), ports: [port], name: name, project: project,
+                 kind: docker ? .container : .dev, claude: leftover ? .finished : .none)
+    }
+    let browser = Proc(pid: 0, ppid: 0, started: "", command: "")
+    return Snapshot(listeners: [
+        item(4321, "old-blog", "astro", leftover: true), item(8000, "test-api", "uvicorn", leftover: true),
+        item(3000, "my-shop", "next-server"), item(5173, "dashboard", "vite"),
+        item(5432, "my-shop", "db", docker: true), item(6379, "my-shop", "redis", docker: true),
+    ], headless: [browser, browser])
+}()
+
 /// `PortNotch --selftest`: only touches processes and folders it creates.
 func selfTest() -> Never {
     var children: [Process] = []

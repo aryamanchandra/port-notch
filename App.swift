@@ -97,6 +97,7 @@ final class Model: ObservableObject {
 
     /// Pass `changed` after stopping something: a scan already under way may have seen it running, so it's redone.
     func refresh(changed: Bool = false) {
+        if isDemo { return }
         guard !scanning else {
             if changed { scanIsStale = true }
             return
@@ -120,6 +121,7 @@ final class Model: ObservableObject {
     }
 
     func stopListeners(_ listeners: [Listener]) {
+        if isDemo { return snapshot.listeners.removeAll { l in listeners.contains { $0.id == l.id } } }
         for l in listeners where !stopping.contains(l.id) {
             let force = stuck.contains(l.id)
             stopping.insert(l.id)
@@ -135,6 +137,7 @@ final class Model: ObservableObject {
     }
 
     func clearHeadless() {
+        if isDemo { return snapshot.headless = [] }
         clearing = true
         let s = snapshot
         DispatchQueue.global(qos: .userInitiated).async {
@@ -514,14 +517,31 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
                                                    queue: .main) { [weak self] _ in self?.place(open: self?.model.open ?? false) },
         ]
+        if isDemo { model.snapshot = demoSnapshot }
         model.refresh()
         let idle = Timer.scheduledTimer(withTimeInterval: 30, repeats: true) { [weak self] _ in self?.model.refresh() }
         idle.tolerance = 10
-        if CommandLine.arguments.contains("--open") { pinned = true; open() }
+        // The first time, show where it lives: there's no Dock icon or window to find it by.
+        let welcomed = UserDefaults.standard.bool(forKey: "welcomed")
+        if keepOpen || !welcomed { show() }
+        UserDefaults.standard.set(true, forKey: "welcomed")
+    }
+
+    /// Opening the app again while it runs shows the panel, for anyone who can't find it.
+    func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows _: Bool) -> Bool {
+        show()
+        return false
     }
 
     /// `--open` keeps the panel open, for looking at it without a mouse.
-    private var pinned = false
+    private let keepOpen = CommandLine.arguments.contains("--open")
+    /// Opened without the mouse, so it waits for the mouse to come and go before it closes.
+    private var awaitingMouse = false
+
+    private func show() {
+        awaitingMouse = true
+        if !model.open { open() }
+    }
 
     /// The display it was dropped on, or the main one while that's unplugged.
     private var screen: NSScreen? {
@@ -530,6 +550,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func dragged(to mouse: CGPoint) {
         guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) else { return }
+        awaitingMouse = false
         if model.open {
             var instantly = Transaction()
             instantly.disablesAnimations = true
@@ -598,7 +619,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         openTimer = Timer.scheduledTimer(withTimeInterval: 0.1, repeats: true) { [weak self] _ in
             guard let self else { return }
             if Date().timeIntervalSince(lastScan) > 2 { lastScan = Date(); self.model.refresh() }
-            if self.pinned || self.mouseIsOver { self.outsideSince = nil; return }
+            if self.mouseIsOver { self.awaitingMouse = false }
+            if self.keepOpen || self.awaitingMouse || self.mouseIsOver { self.outsideSince = nil; return }
             let since = self.outsideSince ?? Date()
             self.outsideSince = since
             if Date().timeIntervalSince(since) > 0.3 { self.model.open = false }
