@@ -2,6 +2,7 @@
 # Builds build/Port-Notch-<version>.dmg.
 #   ./release.sh             signed for this Mac only, to check the installer
 #   ./release.sh --notarize  for sharing: signed with a Developer ID and checked by Apple
+#   ./release.sh --finish    carry on waiting for Apple's check if --notarize gave up
 # --notarize uses the Apple Developer account you're signed in to in Xcode. There are no passwords to set up.
 # The first time, Xcode creates the Developer ID certificate on that account.
 set -euo pipefail
@@ -10,11 +11,11 @@ TEAM="${TEAM_ID:-74ZJ8NCVPZ}"
 APP="build/Port Notch.app"
 VERSION=$(plutil -extract CFBundleShortVersionString raw Resources/Info.plist)
 DMG="build/Port-Notch-$VERSION.dmg"
+ARCHIVE=build/PortNotch.xcarchive EXPORT=build/export OPTIONS=build/export.plist
 
 if [ "${1:-}" = --notarize ]; then
   SIGN_IDENTITY="Apple Development" ./build.sh
   # Xcode signs and notarizes archives, so wrap the app in one.
-  ARCHIVE=build/PortNotch.xcarchive EXPORT=build/export OPTIONS=build/export.plist
   rm -rf "$ARCHIVE" "$EXPORT"
   mkdir -p "$ARCHIVE/Products/Applications"
   ditto "$APP" "$ARCHIVE/Products/Applications/Port Notch.app"
@@ -46,11 +47,19 @@ EOF
 </dict></plist>
 EOF
   xcodebuild -exportArchive -archivePath "$ARCHIVE" -exportPath "$EXPORT" -exportOptionsPlist "$OPTIONS" -allowProvisioningUpdates
+fi
+
+if [ "${1:-}" = --notarize ] || [ "${1:-}" = --finish ]; then
+  # Usually minutes, but a new developer account's first check can take hours.
   echo "Waiting for Apple…"
   for _ in $(seq 40); do
     xcodebuild -exportNotarizedApp -archivePath "$ARCHIVE" -exportPath "$EXPORT" >/dev/null 2>&1 && break
     sleep 15
   done
+  if [ ! -d "$EXPORT/Port Notch.app" ]; then
+    echo "Apple hasn't approved it yet. Keep $ARCHIVE and run ./release.sh --finish later." >&2
+    exit 1
+  fi
   xcrun stapler validate "$EXPORT/Port Notch.app"
   rm -rf "$APP"
   ditto "$EXPORT/Port Notch.app" "$APP"
