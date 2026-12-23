@@ -8,5 +8,8 @@
 <key>CFBundleShortVersionString</key><string>0.1.0</string>
 <key>CFBundleVersion</key><string>1</string>
 <key>LSMinimumSystemVersion</key><string>14.0</string>
+<key>CFBundleIconFile</key><string>AppIcon</string>
+<key>LSApplicationCategoryType</key><string>public.app-category.developer-tools</string>
+<key>NSHumanReadableCopyright</key><string>© 2026 Aryaman Chandra</string>
 <key>LSUIElement</key><true/>
 </dict></plist>
