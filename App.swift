@@ -3,22 +3,55 @@ import ServiceManagement
 import SwiftUI
 
 enum Edge: String, CaseIterable {
-    case left = "Left", right = "Right", top = "Top"
+    case left = "Left", right = "Right", top = "Top", bottom = "Bottom"
 
-    var alignment: Alignment {
-        switch self {
-        case .left: .leading
-        case .right: .trailing
-        case .top: .top
+    /// Whether the edge runs left to right.
+    var isHorizontal: Bool { self == .top || self == .bottom }
+
+    /// A rect of the given size on this edge. `position` is how far along the edge its centre sits, from 0 (left or
+    /// top) to 1. Near a corner it stops where it still fits.
+    func rect(_ size: CGSize, in bounds: CGRect, position: Double, flipped: Bool = false) -> CGRect {
+        func start(_ length: CGFloat, _ total: CGFloat) -> CGFloat { max(0, min(total * position - length / 2, total - length)) }
+        let x: CGFloat = switch self {
+        case .left: 0
+        case .right: bounds.width - size.width
+        case .top, .bottom: start(size.width, bounds.width)
         }
+        let y: CGFloat = switch self {
+        case .top: 0
+        case .bottom: bounds.height - size.height
+        case .left, .right: start(size.height, bounds.height)
+        }
+        // y counts down from the top as in SwiftUI. Screens count up from the bottom.
+        return CGRect(x: bounds.minX + x, y: flipped ? bounds.minY + y : bounds.maxY - y - size.height, width: size.width, height: size.height)
     }
 
-    /// A rect of the given size, centred on this edge of the screen.
-    func rect(_ size: CGSize, on screen: CGRect) -> CGRect {
-        switch self {
-        case .left: CGRect(x: screen.minX, y: screen.midY - size.height / 2, width: size.width, height: size.height)
-        case .right: CGRect(x: screen.maxX - size.width, y: screen.midY - size.height / 2, width: size.width, height: size.height)
-        case .top: CGRect(x: screen.midX - size.width / 2, y: screen.maxY - size.height, width: size.width, height: size.height)
+    /// The edge nearest to a point on screen, and the position along it.
+    static func nearest(to point: CGPoint, in screen: CGRect, current: Edge) -> (edge: Edge, position: Double) {
+        let distances: [(Edge, CGFloat)] = [
+            (.left, point.x - screen.minX), (.right, screen.maxX - point.x),
+            (.top, screen.maxY - point.y), (.bottom, point.y - screen.minY),
+        ]
+        // Favour the current edge a little, so it doesn't flicker between two near a corner.
+        let edge = distances.min { $0.1 - ($0.0 == current ? 30 : 0) < $1.1 - ($1.0 == current ? 30 : 0) }!.0
+        let position = edge.isHorizontal ? (point.x - screen.minX) / screen.width : (screen.maxY - point.y) / screen.height
+        return (edge, min(1, max(0, position)))
+    }
+}
+
+/// Places the notch along its edge of the window, by the same rule that places the window on the screen.
+struct EdgeLayout: Layout {
+    let edge: Edge
+    let position: Double
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews _: Subviews, cache _: inout ()) -> CGSize {
+        proposal.replacingUnspecifiedDimensions()
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache _: inout ()) {
+        for view in subviews {
+            let rect = edge.rect(view.sizeThatFits(proposal), in: bounds, position: position, flipped: true)
+            view.place(at: rect.origin, proposal: proposal)
         }
     }
 }
@@ -27,6 +60,14 @@ final class Model: ObservableObject {
     @Published var open = false
     @Published var edge = Edge(rawValue: UserDefaults.standard.string(forKey: "edge") ?? "") ?? .left {
         didSet { UserDefaults.standard.set(edge.rawValue, forKey: "edge") }
+    }
+    /// How far along the edge it sits, from 0 (left or top) to 1.
+    @Published var position = UserDefaults.standard.object(forKey: "position") == nil ? 0.5 : UserDefaults.standard.double(forKey: "position") {
+        didSet { UserDefaults.standard.set(position, forKey: "position") }
+    }
+    /// UUID of the display it was dropped on.
+    var display = UserDefaults.standard.string(forKey: "display") {
+        didSet { UserDefaults.standard.set(display, forKey: "display") }
     }
     @Published var showAll = UserDefaults.standard.bool(forKey: "showAll") {
         didSet { UserDefaults.standard.set(showAll, forKey: "showAll") }
@@ -37,8 +78,10 @@ final class Model: ObservableObject {
     /// Processes that ignored a polite stop and need a forced one.
     @Published var stuck: Set<String> = []
     @Published var clearing = false
-    /// The camera notch, when docked at the top of a screen that has one.
+    /// The camera notch, when the tab sits right under it.
     @Published var camera = CGSize.zero
+    /// Space the open panel leaves at the top so the camera never covers it.
+    @Published var topInset: CGFloat = 0
     /// Size of the visible black shape. The window around it is larger and transparent.
     var shapeSize = CGSize.zero
     /// Opens the panel. Set by the app, which has to enlarge the window first.
@@ -118,7 +161,7 @@ struct NotchShape: Shape {
 
     func path(in rect: CGRect) -> Path {
         // Drawn hanging from the top, then turned to the edge it sits on.
-        let w = edge == .top ? rect.width : rect.height, h = edge == .top ? rect.height : rect.width
+        let w = edge.isHorizontal ? rect.width : rect.height, h = edge.isHorizontal ? rect.height : rect.width
         let r = min(radius, h / 2, w / 2 - ear), e = min(ear, h - r)
         var p = Path()
         p.move(to: .zero)
@@ -132,6 +175,7 @@ struct NotchShape: Shape {
         p.closeSubpath()
         let turn: CGAffineTransform = switch edge {
         case .top: .identity
+        case .bottom: CGAffineTransform(a: 1, b: 0, c: 0, d: -1, tx: 0, ty: rect.height)
         case .left: CGAffineTransform(a: 0, b: 1, c: 1, d: 0, tx: 0, ty: 0)
         case .right: CGAffineTransform(a: 0, b: 1, c: -1, d: 0, tx: rect.width, ty: 0)
         }
@@ -146,33 +190,38 @@ struct NotchView: View {
     var body: some View {
         let ear: CGFloat = model.open ? 16 : 8
         let shape = NotchShape(edge: model.edge, ear: ear, radius: model.open ? 22 : 9)
+        EdgeLayout(edge: model.edge, position: model.position) {
+            notch(ear: ear, shape: shape)
+        }
+        .animation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.12), value: model.open)
+        .environment(\.colorScheme, .dark)
+    }
+
+    private func notch(ear: CGFloat, shape: NotchShape) -> some View {
         ZStack {
             if model.open {
                 PanelView(model: model)
-                    .padding(.top, model.edge == .top ? model.camera.height : 0)
+                    .padding(.top, model.topInset)
                     .transition(.opacity)
             } else {
                 tab.transition(.opacity)
             }
         }
-        .padding(model.edge == .top ? .horizontal : .vertical, ear)
+        .padding(model.edge.isHorizontal ? .horizontal : .vertical, ear)
         .background(shape.fill(.black))
         .clipShape(shape)
         .contentShape(shape)
         .onGeometryChange(for: CGSize.self) { $0.size } action: { model.shapeSize = $0 }
         .contextMenu { SettingsMenu(model: model) }
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: model.edge.alignment)
-        .animation(reduceMotion ? nil : .spring(duration: 0.32, bounce: 0.12), value: model.open)
-        .environment(\.colorScheme, .dark)
     }
 
     private var tab: some View {
-        let long = max(72, model.camera.width), top = model.edge == .top
+        let long = max(72, model.camera.width), horizontal = model.edge.isHorizontal
         return Capsule()
             .fill(model.needsAttention ? Color.orange : Color.white.opacity(0.35))
-            .frame(width: top ? 24 : 4, height: top ? 4 : 24)
-            .frame(width: top ? long : 14, height: top ? 14 : long)
-            .padding(.top, top ? model.camera.height : 0)
+            .frame(width: horizontal ? 24 : 4, height: horizontal ? 4 : 24)
+            .frame(width: horizontal ? long : 14, height: horizontal ? 14 : long)
+            .padding(.top, model.camera.height)
             .accessibilityElement()
             .accessibilityLabel(model.needsAttention ? "Port Notch, leftovers found" : "Port Notch")
             .accessibilityAddTraits(.isButton)
@@ -381,6 +430,36 @@ struct ConfirmButton: View {
 final class NotchPanel: NSPanel {
     // Lets buttons and menus work without taking focus from the app being used.
     override var canBecomeKey: Bool { true }
+
+    var onDrag: (CGPoint) -> Void = { _ in }
+    private(set) var isDragging = false
+    private var pressedAt: CGPoint?
+
+    /// Dragging from anywhere on the notch moves it, buttons included. Short of 6pt it's still a click.
+    override func sendEvent(_ event: NSEvent) {
+        let mouse = NSEvent.mouseLocation
+        switch event.type {
+        case .leftMouseDown:
+            pressedAt = mouse
+        case .leftMouseDragged:
+            if !isDragging, let start = pressedAt, hypot(mouse.x - start.x, mouse.y - start.y) > 6 {
+                isDragging = true
+                // Release the pressed button from far away, which cancels it.
+                if let cancel = NSEvent.mouseEvent(with: .leftMouseUp, location: CGPoint(x: -9999, y: -9999), modifierFlags: [],
+                                                   timestamp: event.timestamp, windowNumber: windowNumber, context: nil,
+                                                   eventNumber: event.eventNumber, clickCount: 1, pressure: 0) {
+                    super.sendEvent(cancel)
+                }
+            }
+            if isDragging { return onDrag(mouse) }
+        case .leftMouseUp:
+            pressedAt = nil
+            if isDragging { isDragging = false; return }
+        default: break
+        }
+        super.sendEvent(event)
+    }
+
     // macOS otherwise pushes windows down below the menu bar.
     override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect { frameRect }
 }
@@ -418,6 +497,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         let view = HoverHostingView(rootView: NotchView(model: model))
         view.sizingOptions = []
         view.safeAreaRegions = []
+        panel.onDrag = { [weak self] in self?.dragged(to: $0) }
         view.onEnter = { [weak self] in self?.entered() }
         panel.contentView = view
         model.requestOpen = { [weak self] in self?.open() }
@@ -427,8 +507,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         observers = [
             model.$open.dropFirst().removeDuplicates().receive(on: DispatchQueue.main).sink { [weak self] in self?.openChanged($0) },
             model.$edge.dropFirst().receive(on: DispatchQueue.main).sink { [weak self] _ in
-                self?.model.open = false
-                self?.place()
+                guard let self, !self.panel.isDragging else { return }
+                self.model.open = false
+                self.place()
             },
             NotificationCenter.default.addObserver(forName: NSApplication.didChangeScreenParametersNotification, object: nil,
                                                    queue: .main) { [weak self] _ in self?.place(open: self?.model.open ?? false) },
@@ -442,33 +523,55 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// `--open` keeps the panel open, for looking at it without a mouse.
     private var pinned = false
 
-    // ponytail: main display only, one panel per screen if external monitors need it
-    private var screen: NSScreen? { NSScreen.screens.first }
+    /// The display it was dropped on, or the main one while that's unplugged.
+    private var screen: NSScreen? {
+        NSScreen.screens.first { $0.uuid == model.display } ?? NSScreen.screens.first
+    }
+
+    private func dragged(to mouse: CGPoint) {
+        guard let screen = NSScreen.screens.first(where: { NSMouseInRect(mouse, $0.frame, false) }) else { return }
+        if model.open {
+            var instantly = Transaction()
+            instantly.disablesAnimations = true
+            withTransaction(instantly) { model.open = false }
+        }
+        var (edge, position) = Edge.nearest(to: mouse, in: screen.frame, current: model.edge)
+        // Click into place under the camera instead of sitting half behind it.
+        if edge == .top, let camera = screen.camera, abs(position - 0.5) * screen.frame.width < camera.width { position = 0.5 }
+        if model.display != screen.uuid { model.display = screen.uuid }
+        if model.edge != edge { model.edge = edge }
+        if model.position != position { model.position = position }
+        place()
+    }
 
     private func place(open: Bool = false) {
         guard let screen else { return }
-        var camera = CGSize.zero
-        if model.edge == .top, let l = screen.auxiliaryTopLeftArea, let r = screen.auxiliaryTopRightArea {
-            camera = CGSize(width: screen.frame.width - l.width - r.width, height: screen.safeAreaInsets.top)
+        let camera = model.edge == .top ? screen.camera : nil
+        let tabCamera = model.position == 0.5 ? camera ?? .zero : .zero
+        if model.camera != tabCamera { model.camera = tabCamera }
+        if model.topInset != camera?.height ?? 0 { model.topInset = camera?.height ?? 0 }
+        // Small while closed. Open, it spans the edge so the panel can grow from the tab wherever that is;
+        // clicks go through the transparent part.
+        let long = max(72, tabCamera.width) + 16, short = 14 + tabCamera.height
+        let size = switch (open, model.edge.isHorizontal) {
+        case (true, true): CGSize(width: screen.frame.width, height: 560)
+        case (true, false): CGSize(width: 400, height: screen.frame.height)
+        case (false, true): CGSize(width: long, height: short)
+        case (false, false): CGSize(width: short, height: long)
         }
-        if model.camera != camera { model.camera = camera }
-        // Small while closed, so the transparent part never covers other apps.
-        let long = max(72, camera.width) + 16, short = 14 + camera.height
-        let closed = model.edge == .top ? CGSize(width: long, height: short) : CGSize(width: short, height: long)
-        let size = open ? CGSize(width: 400, height: 560) : closed
-        panel.setFrame(model.edge.rect(size, on: screen.frame), display: true)
+        panel.setFrame(model.edge.rect(size, in: screen.frame, position: model.position), display: true)
     }
 
     private var mouseIsOver: Bool {
         guard let screen else { return false }
-        return model.edge.rect(model.shapeSize, on: screen.frame).insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation)
+        return model.edge.rect(model.shapeSize, in: screen.frame, position: model.position).insetBy(dx: -8, dy: -8).contains(NSEvent.mouseLocation)
     }
 
     private func entered() {
-        guard !model.open else { return }
+        guard !model.open, !panel.isDragging else { return }
         // A short dwell, so passing over the edge doesn't open it.
         DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { [weak self] in
-            guard let self, self.mouseIsOver else { return }
+            guard let self, self.mouseIsOver, !self.panel.isDragging else { return }
             self.open()
         }
     }
@@ -500,5 +603,19 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             self.outsideSince = since
             if Date().timeIntervalSince(since) > 0.3 { self.model.open = false }
         }
+    }
+}
+
+extension NSScreen {
+    var uuid: String? {
+        guard let id = deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? CGDirectDisplayID,
+              let uuid = CGDisplayCreateUUIDFromDisplayID(id)?.takeRetainedValue() else { return nil }
+        return CFUUIDCreateString(nil, uuid) as String
+    }
+
+    /// Size of the camera notch, if this display has one.
+    var camera: CGSize? {
+        guard let l = auxiliaryTopLeftArea, let r = auxiliaryTopRightArea else { return nil }
+        return CGSize(width: frame.width - l.width - r.width, height: safeAreaInsets.top)
     }
 }

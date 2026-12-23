@@ -71,6 +71,15 @@ func selfTest() -> Never {
         Listener(target: .process(p), ports: ports, name: "Docker", project: nil, kind: .protected, claude: .none)
     }
     expect(withoutContainerPorts([docker([5433]), docker([80, 5433])], containers: containers).map(\.ports) == [[80]], "container ports listed once")
+    let screen = CGRect(x: 100, y: 0, width: 1000, height: 800), tab = CGSize(width: 14, height: 88)
+    expect(Edge.left.rect(tab, in: screen, position: 0.25) == CGRect(x: 100, y: 556, width: 14, height: 88)
+        && Edge.left.rect(tab, in: screen, position: 0) == CGRect(x: 100, y: 712, width: 14, height: 88)
+        && Edge.right.rect(tab, in: screen, position: 1) == CGRect(x: 1086, y: 0, width: 14, height: 88)
+        && Edge.bottom.rect(tab, in: screen, position: 0.5).minY == 0 && Edge.top.rect(tab, in: screen, position: 0.5).maxY == 800,
+        "position along an edge, kept on screen")
+    let drop = Edge.nearest(to: CGPoint(x: 1090, y: 600), in: screen, current: .left)
+    expect(drop.edge == .right && drop.position == 0.25, "dropped on the nearest edge")
+    expect(Edge.nearest(to: CGPoint(x: 120, y: 790), in: screen, current: .left).edge == .left, "no flicker at a corner")
     let started = Date()
     expect(run("/bin/sleep", ["20"], timeout: 0.5).isEmpty && Date().timeIntervalSince(started) < 5, "hung command is cut off")
     let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
