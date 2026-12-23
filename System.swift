@@ -1,0 +1,267 @@
+import Darwin
+import Foundation
+
+struct Proc: Equatable {
+    let pid: pid_t
+    let ppid: pid_t
+    /// Start time as `ps` prints it. With the pid it identifies a process even if the pid is reused.
+    let started: String
+    let command: String
+}
+
+enum ClaudeOrigin { case none, running, finished }
+
+struct Listener: Identifiable {
+    enum Kind { case dev, protected, airPlay }
+    let proc: Proc
+    let ports: [Int]
+    let name: String
+    let project: String?
+    let kind: Kind
+    let claude: ClaudeOrigin
+    var id: pid_t { proc.pid }
+    /// Safe for the "Stop All" sweep: started by a Claude session that is gone, and not a database or VM.
+    var isLeftover: Bool { claude == .finished && kind == .dev }
+}
+
+struct Snapshot {
+    var listeners: [Listener] = []
+    var headless: [Proc] = []
+    /// Throwaway browser profiles in the temp folders that nothing is using.
+    var profiles: [String] = []
+}
+
+// MARK: - Parsing
+
+func run(_ path: String, _ args: [String]) -> String {
+    let p = Process(), out = Pipe()
+    p.executableURL = URL(fileURLWithPath: path)
+    p.arguments = args
+    p.environment = ["LC_ALL": "C"]
+    p.standardOutput = out
+    p.standardError = FileHandle.nullDevice
+    guard (try? p.run()) != nil else { return "" }
+    let data = out.fileHandleForReading.readDataToEndOfFile()
+    p.waitUntilExit()
+    return String(decoding: data, as: UTF8.self)
+}
+
+/// Parses `ps -o pid=,ppid=,lstart=,command=`.
+func parseProcs(_ text: String) -> [pid_t: Proc] {
+    var procs: [pid_t: Proc] = [:]
+    for line in text.split(separator: "\n") {
+        let f = line.split(separator: " ", maxSplits: 7, omittingEmptySubsequences: true)
+        guard f.count == 8, let pid = pid_t(f[0]), let ppid = pid_t(f[1]) else { continue }
+        procs[pid] = Proc(pid: pid, ppid: ppid, started: f[2...6].joined(separator: " "),
+                          command: f[7].trimmingCharacters(in: .whitespaces))
+    }
+    return procs
+}
+
+/// Parses `lsof -Fpn` into the names listed under each pid.
+func parseLsof(_ text: String) -> [pid_t: [String]] {
+    var names: [pid_t: [String]] = [:]
+    var pid: pid_t = 0
+    for line in text.split(separator: "\n") {
+        if line.first == "p" { pid = pid_t(line.dropFirst()) ?? 0 }
+        if line.first == "n" { names[pid, default: []].append(String(line.dropFirst())) }
+    }
+    return names
+}
+
+func port(from address: String) -> Int? { address.split(separator: ":").last.flatMap { Int($0) } }
+
+/// "node /x/node_modules/.bin/vite --host" reads as "vite", "/usr/bin/ruby" as "ruby".
+func displayName(executable: String, command: String) -> String {
+    if let app = executable.split(separator: "/").first(where: { $0.hasSuffix(".app") }), executable.hasPrefix("/Applications/") {
+        return String(app.dropLast(4))
+    }
+    func base(_ s: some StringProtocol) -> String { String(s.split(separator: "/").last ?? "") }
+    let words = command.split(separator: " ")
+    // Servers such as Next.js replace their command line with a title.
+    if let first = words.first, !first.contains("/"), first.hasPrefix("next-server") { return "next-server" }
+    let exe = base(executable)
+    let interpreters = ["node", "bun", "deno", "python", "ruby", "php", "tsx"]
+    if interpreters.contains(where: { exe.lowercased().hasPrefix($0) }) {
+        if let m = words.firstIndex(of: "-m"), m + 1 < words.count { return String(words[m + 1]) }
+        if let script = words.dropFirst().first(where: { !$0.hasPrefix("-") }) { return base(script) }
+    }
+    return exe
+}
+
+func claudeOrigin(of proc: Proc, environment: String, procs: [pid_t: Proc]) -> ClaudeOrigin {
+    guard environment.range(of: #"(^| )CLAUDECODE=1( |$)"#, options: .regularExpression) != nil else { return .none }
+    func isClaude(_ p: Proc?) -> Bool { p?.command.lowercased().contains("claude") ?? false }
+    if let r = environment.range(of: #"(?<= )CLAUDE_PID=\d+"#, options: .regularExpression),
+       let pid = pid_t(environment[r].dropFirst("CLAUDE_PID=".count)) {
+        return isClaude(procs[pid]) ? .running : .finished
+    }
+    // Older Claude Code versions don't pass their pid, so look for it among the ancestors.
+    var next = procs[proc.ppid], hops = 0
+    while let p = next, hops < 50 {
+        if isClaude(p) { return .running }
+        next = procs[p.ppid]
+        hops += 1
+    }
+    return .finished
+}
+
+/// Stopping these breaks more than one project, so they ask first and are never swept.
+let infrastructure: Set = [
+    "limactl", "colima", "ssh", "cloudflared", "ngrok", "ollama", "postgres", "mysqld", "mariadbd", "mongod", "redis-server",
+    "com.docker.backend", "nginx", "httpd", "caddy",
+]
+
+/// nil hides the listener: macOS restarts its own services, so stopping them does nothing useful.
+func kind(executable: String, ports: [Int]) -> Listener.Kind? {
+    let name = (executable as NSString).lastPathComponent
+    if name == "ControlCenter" { return ports.contains(5000) || ports.contains(7000) ? .airPlay : nil }
+    if ["/System/", "/usr/libexec/", "/usr/sbin/"].contains(where: executable.hasPrefix), !infrastructure.contains(name) { return nil }
+    if executable.hasPrefix("/Applications/") || executable.hasPrefix(NSHomeDirectory() + "/Applications/") { return .protected }
+    return infrastructure.contains(name) ? .protected : .dev
+}
+
+func isHeadlessBrowser(executable: String, command: String) -> Bool {
+    let name = (executable as NSString).lastPathComponent.lowercased()
+    let browser = ["chrom", "edge", "brave", "headless"].contains { name.contains($0) }
+    return browser && !command.contains(" --type=") && (command.contains(" --headless") || name.contains("headless"))
+}
+
+func userDataDir(_ command: String) -> String? {
+    command.range(of: #"(?<= --user-data-dir=).+?(?= --| about:| https?:|$)"#, options: .regularExpression).map { String(command[$0]) }
+}
+
+// MARK: - Scanning
+
+func executablePath(_ proc: Proc) -> String {
+    var buffer = [CChar](repeating: 0, count: 4096)
+    guard proc_pidpath(proc.pid, &buffer, UInt32(buffer.count)) > 0 else {
+        return proc.command.split(separator: " ").first.map(String.init) ?? ""
+    }
+    return String(cString: buffer)
+}
+
+/// The repo a process runs in, plus the folder inside it for monorepos.
+func projectName(cwd: String) -> String? {
+    let home = URL(fileURLWithPath: NSHomeDirectory()), folder = URL(fileURLWithPath: cwd)
+    guard cwd.hasPrefix(home.path + "/"), !cwd.hasPrefix(home.path + "/.") else { return nil }
+    var root = folder
+    while root.path != home.path, root.path != "/" {
+        if FileManager.default.fileExists(atPath: root.appendingPathComponent(".git").path) {
+            return root.path == folder.path ? root.lastPathComponent : "\(root.lastPathComponent)/\(folder.lastPathComponent)"
+        }
+        root.deleteLastPathComponent()
+    }
+    return folder.lastPathComponent
+}
+
+/// This user's processes. Ports held by other users (root) need admin rights and aren't listed.
+func currentProcs() -> [pid_t: Proc] { parseProcs(run("/bin/ps", ["-xwwo", "pid=,ppid=,lstart=,command="])) }
+
+func scan() -> Snapshot {
+    let procs = currentProcs()
+    var snapshot = Snapshot()
+
+    let ports = parseLsof(run("/usr/sbin/lsof", ["-nP", "-a", "-u", "\(getuid())", "-iTCP", "-sTCP:LISTEN", "-Fpn"]))
+        .mapValues { Array(Set($0.compactMap(port(from:)))).sorted() }
+    if !ports.isEmpty {
+        let pids = ports.keys.map(String.init).joined(separator: ",")
+        let folders = parseLsof(run("/usr/sbin/lsof", ["-a", "-p", pids, "-d", "cwd", "-Fpn"]))
+        // Environments are only readable for the user's own processes, which is all we need.
+        let environments = parseProcs(run("/bin/ps", ["-Ewwo", "pid=,ppid=,lstart=,command=", "-p", pids]))
+        for (pid, ports) in ports {
+            guard let proc = procs[pid], !ports.isEmpty else { continue }
+            let exe = executablePath(proc)
+            guard let kind = kind(executable: exe, ports: ports) else { continue }
+            snapshot.listeners.append(Listener(
+                proc: proc, ports: ports,
+                name: kind == .airPlay ? "AirPlay Receiver" : displayName(executable: exe, command: proc.command),
+                project: folders[pid]?.first.flatMap(projectName(cwd:)), kind: kind,
+                claude: claudeOrigin(of: proc, environment: environments[pid]?.command ?? "", procs: procs)))
+        }
+        func rank(_ l: Listener) -> Int { l.isLeftover ? 0 : l.kind == .dev ? 1 : 2 }
+        snapshot.listeners.sort { (rank($0), $0.ports[0]) < (rank($1), $1.ports[0]) }
+    }
+
+    snapshot.headless = procs.values
+        .filter { $0.command.contains("headless") && isHeadlessBrowser(executable: executablePath($0), command: $0.command) }
+        .sorted { $0.pid < $1.pid }
+    let commands = procs.values.map(\.command)
+    snapshot.profiles = tempFolders.flatMap { root in
+        ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).map { root + "/" + $0 }
+    }.filter { isThrowawayProfile($0) && !isInUse($0, commands: commands) }.sorted()
+    return snapshot
+}
+
+// MARK: - Browser profiles
+
+let tempFolders = [NSTemporaryDirectory(), "/tmp"].map(realPath)
+
+func realPath(_ path: String) -> String {
+    guard let p = realpath(path, nil) else { return path }
+    defer { free(p) }
+    return String(cString: p)
+}
+
+/// Only a real folder, owned by this user, inside a temp folder, that looks like a Chromium profile.
+/// The user's own browser profile lives in ~/Library and can never match.
+func isThrowawayProfile(_ path: String) -> Bool {
+    var info = stat()
+    guard lstat(path, &info) == 0, info.st_mode & S_IFMT == S_IFDIR, info.st_uid == getuid() else { return false }
+    guard tempFolders.contains(where: { realPath(path).hasPrefix($0 + "/") }) else { return false }
+    let name = (path as NSString).lastPathComponent
+    if name.hasPrefix("playwright_") && name.contains("profile-") || name.hasPrefix("puppeteer_dev_") { return true }
+    return ["Local State", "Default"].allSatisfy { FileManager.default.fileExists(atPath: path + "/" + $0) }
+}
+
+func isInUse(_ profile: String, commands: [String]) -> Bool {
+    let name = (profile as NSString).lastPathComponent
+    if commands.contains(where: { $0.contains(name) }) { return true }
+    // Chrome links SingletonLock to "<host>-<pid>" while it has the profile open.
+    guard let lock = try? FileManager.default.destinationOfSymbolicLink(atPath: profile + "/SingletonLock"),
+          let pid = lock.split(separator: "-").last.flatMap({ pid_t($0) }) else { return false }
+    return kill(pid, 0) == 0 || errno == EPERM
+}
+
+func diskUsage(_ paths: [String]) -> Int64 {
+    guard !paths.isEmpty else { return 0 }
+    return run("/usr/bin/du", ["-sk"] + paths).split(separator: "\n")
+        .compactMap { $0.split(separator: "\t").first.flatMap { Int64($0) } }.reduce(0, +) * 1024
+}
+
+// MARK: - Stopping
+
+func isAlive(_ proc: Proc) -> Bool {
+    parseProcs(run("/bin/ps", ["-wwo", "pid=,ppid=,lstart=,command=", "-p", "\(proc.pid)"]))[proc.pid]?.started == proc.started
+}
+
+/// Signals the process only if the pid still belongs to it, then waits. Returns whether it exited.
+func stop(_ proc: Proc, signal: Int32 = SIGTERM, wait: TimeInterval = 3) -> Bool {
+    guard isAlive(proc) else { return true }
+    kill(proc.pid, signal)
+    let deadline = Date().addingTimeInterval(wait)
+    while Date() < deadline {
+        if !isAlive(proc) { return true }
+        usleep(100_000)
+    }
+    return !isAlive(proc)
+}
+
+/// Stops headless browsers, then deletes their throwaway profiles and the given leftover ones.
+func stopAndClear(headless: [Proc], profiles: [String]) {
+    DispatchQueue.concurrentPerform(iterations: headless.count) { i in
+        if !stop(headless[i]) { _ = stop(headless[i], signal: SIGKILL) }
+    }
+    var remaining = Set((headless.compactMap { userDataDir($0.command) } + profiles).map(realPath)).filter(isThrowawayProfile)
+    // Browser helpers can hold files for a moment after the main process exits.
+    for attempt in 0..<4 where !remaining.isEmpty {
+        if attempt > 0 { usleep(700_000) }
+        let commands = currentProcs().values.map(\.command)
+        let open = run("/usr/sbin/lsof", ["-nP", "-u", "\(getuid())", "-Fn"])
+        guard !commands.isEmpty, !open.isEmpty else { return } // can't tell what's in use, so delete nothing
+        for path in remaining where !isInUse(path, commands: commands) && !open.contains("n" + path + "/") {
+            try? FileManager.default.removeItem(atPath: path)
+            remaining.remove(path)
+        }
+    }
+}
