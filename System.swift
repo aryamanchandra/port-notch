@@ -22,6 +22,9 @@ struct Listener: Identifiable {
     var id: pid_t { proc.pid }
     /// Safe for the "Stop All" sweep: started by a Claude session that is gone, and not a database or VM.
     var isLeftover: Bool { claude == .finished && kind == .dev }
+    /// Worth showing by default. Ports from 49152 up are picked at random by tools, not by a dev server's config.
+    var isProjectServer: Bool { kind == .dev && (ports[0] < 49152 || isLeftover) }
+    var label: String { kind == .dev ? project ?? name : name }
 }
 
 struct Snapshot {

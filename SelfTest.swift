@@ -55,6 +55,11 @@ func selfTest() -> Never {
     expect(displayName(executable: "/opt/Python", command: "python3 -m http.server 80") == "http.server", "module name")
     expect(kind(executable: "/usr/bin/ssh", ports: [80]) == .protected && kind(executable: "/usr/libexec/rapportd", ports: [1]) == nil
         && kind(executable: "/opt/homebrew/bin/node", ports: [1]) == .dev, "kinds")
+    func shown(_ port: Int, _ kind: Listener.Kind, _ claude: ClaudeOrigin) -> Bool {
+        Listener(proc: p, ports: [port], name: "", project: nil, kind: kind, claude: claude).isProjectServer
+    }
+    expect(shown(3000, .dev, .none) && shown(56755, .dev, .finished) && !shown(56755, .dev, .none) && !shown(53, .protected, .finished),
+           "shows only project servers")
     let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     expect(isHeadlessBrowser(executable: chrome, command: chrome + " --headless=new"), "headless")
     expect(!isHeadlessBrowser(executable: chrome, command: chrome) && !isHeadlessBrowser(executable: "/bin/zsh", command: "zsh -c chrome --headless")

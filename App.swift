@@ -28,6 +28,9 @@ final class Model: ObservableObject {
     @Published var edge = Edge(rawValue: UserDefaults.standard.string(forKey: "edge") ?? "") ?? .left {
         didSet { UserDefaults.standard.set(edge.rawValue, forKey: "edge") }
     }
+    @Published var showAll = UserDefaults.standard.bool(forKey: "showAll") {
+        didSet { UserDefaults.standard.set(showAll, forKey: "showAll") }
+    }
     @Published var snapshot = Snapshot()
     @Published var profileBytes: Int64 = 0
     @Published var stopping: Set<pid_t> = []
@@ -44,6 +47,7 @@ final class Model: ObservableObject {
     private var scanning = false
     private var measured: [String] = []
 
+    var visible: [Listener] { showAll ? snapshot.listeners : snapshot.listeners.filter(\.isProjectServer) }
     var leftovers: [Listener] { snapshot.listeners.filter(\.isLeftover) }
     var needsAttention: Bool { !leftovers.isEmpty || !snapshot.headless.isEmpty }
 
@@ -174,6 +178,7 @@ struct SettingsMenu: View {
         Picker("Position", selection: $model.edge) {
             ForEach(Edge.allCases, id: \.self) { Text($0.rawValue) }
         }
+        Toggle("Show Apps and Services", isOn: $model.showAll)
         Toggle("Open at Login", isOn: Binding(
             get: { SMAppService.mainApp.status == .enabled },
             set: { on in try? on ? SMAppService.mainApp.register() : SMAppService.mainApp.unregister() }))
@@ -182,131 +187,138 @@ struct SettingsMenu: View {
     }
 }
 
+private let rowHeight: CGFloat = 32
+
 struct PanelView: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        let listeners = model.snapshot.listeners
-        VStack(alignment: .leading, spacing: 12) {
-            HStack {
-                Text("Ports").font(.headline)
-                Spacer()
-                Menu { SettingsMenu(model: model) } label: { Image(systemName: "ellipsis.circle") }
-                    .menuStyle(.borderlessButton).menuIndicator(.hidden).fixedSize()
-                    .accessibilityLabel("Settings")
-            }
-            if !model.leftovers.isEmpty {
-                HStack {
-                    Text("\(model.leftovers.count) left running by finished Claude sessions")
-                        .font(.callout).foregroundStyle(.orange)
-                    Spacer()
-                    Button("Stop All") { model.stopListeners(model.leftovers) }
-                }
-            }
+        let listeners = model.visible, labels = listeners.map(\.label)
+        let hasData = !model.snapshot.headless.isEmpty || !model.snapshot.profiles.isEmpty
+        VStack(spacing: 4) {
             if listeners.isEmpty {
-                Text("No ports in use").foregroundStyle(.secondary)
+                Text("No servers running").foregroundStyle(.secondary).frame(height: rowHeight)
             } else {
                 ScrollView {
                     VStack(spacing: 0) {
-                        ForEach(listeners) { ListenerRow(model: model, listener: $0).frame(height: 40) }
+                        ForEach(listeners) { l in
+                            // The process name only matters when two servers share a project.
+                            ListenerRow(model: model, listener: l, showsName: labels.filter { $0 == l.label }.count > 1)
+                        }
                     }
                 }
                 .scrollIndicators(.never)
-                .frame(height: min(CGFloat(listeners.count) * 40, 300))
+                .frame(height: min(CGFloat(listeners.count), 9.5) * rowHeight)
             }
-            Divider()
-            headless
+            if model.leftovers.count > 1 || hasData { Divider().padding(.horizontal, 8) }
+            if model.leftovers.count > 1 {
+                FooterRow(title: "Claude leftovers", detail: "\(model.leftovers.count)") {
+                    ConfirmButton(title: "Stop All", confirm: false) { model.stopListeners(model.leftovers) }
+                }
+            }
+            if hasData { chrome }
         }
-        .controlSize(.small)
-        .padding(16)
-        .frame(width: 340)
+        .padding(12)
+        .frame(width: 260)
     }
 
-    private var headless: some View {
+    private var chrome: some View {
         let running = model.snapshot.headless.count, profiles = model.snapshot.profiles
         let size = ByteCountFormatter.string(fromByteCount: model.profileBytes, countStyle: .file)
-        return HStack {
-            VStack(alignment: .leading, spacing: 2) {
-                Text("Headless Chrome")
-                Text([running > 0 ? "\(running) running" : "None running", profiles.isEmpty ? nil : "\(size) of old data"]
-                    .compactMap { $0 }.joined(separator: " · "))
-                    .font(.caption).foregroundStyle(running > 0 ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-            }
-            Spacer()
+        return FooterRow(title: "Headless Chrome", detail: running > 0 ? "\(running) running" : size) {
             if model.clearing {
                 ProgressView().controlSize(.small)
-            } else if running > 0 || !profiles.isEmpty {
-                ConfirmButton(title: running > 0 ? "Stop & Clear" : "Clear", confirm: true) { model.clearHeadless() }
-                    .help(profiles.isEmpty ? "Stops headless Chrome and deletes its temporary profile"
-                        : "Deletes these temporary profiles:\n" + profiles.joined(separator: "\n"))
+            } else {
+                ConfirmButton(title: running > 0 ? "Stop" : "Clear", confirm: true) { model.clearHeadless() }
+                    .help((running > 0 ? "Stops headless Chrome and deletes its temporary data" : "Deletes temporary data headless Chrome left behind")
+                        + (profiles.isEmpty ? "" : ":\n" + profiles.joined(separator: "\n")))
             }
         }
     }
 }
 
-struct ListenerRow: View {
-    @ObservedObject var model: Model
-    let listener: Listener
+struct FooterRow<Action: View>: View {
+    let title: String
+    let detail: String
+    @ViewBuilder let action: Action
 
     var body: some View {
-        HStack(spacing: 8) {
-            VStack(alignment: .leading, spacing: 2) {
-                HStack(spacing: 6) {
-                    ForEach(listener.ports.prefix(3), id: \.self, content: portLabel)
-                    if listener.ports.count > 3 { Text("+\(listener.ports.count - 3)").foregroundStyle(.secondary) }
-                    Text(listener.name).lineLimit(1).truncationMode(.middle)
-                }
-                if let detail {
-                    Text(detail).font(.caption).lineLimit(1)
-                        .foregroundStyle(listener.isLeftover ? AnyShapeStyle(.orange) : AnyShapeStyle(.secondary))
-                }
-            }
+        HStack(spacing: 6) {
+            Text(title)
+            Text(detail).foregroundStyle(.secondary).monospacedDigit()
             Spacer(minLength: 0)
             action
         }
-        .help(listener.proc.command)
+        .lineLimit(1)
+        .font(.callout)
+        .padding(.horizontal, 8)
+        .frame(height: rowHeight)
+    }
+}
+
+/// "3000  my-project  ×". Click the row to open it in the browser.
+struct ListenerRow: View {
+    @ObservedObject var model: Model
+    let listener: Listener
+    let showsName: Bool
+    @State private var hovering = false
+
+    var body: some View {
+        HStack(spacing: 0) {
+            if listener.kind == .dev {
+                Button { NSWorkspace.shared.open(URL(string: "http://localhost:\(listener.ports[0])")!) } label: { label }
+                    .buttonStyle(.plain)
+                    .accessibilityHint("Opens in browser")
+            } else {
+                label
+            }
+            action
+        }
+        .padding(.horizontal, 8)
+        .frame(height: rowHeight)
+        .background(.white.opacity(hovering ? 0.1 : 0), in: .rect(cornerRadius: 8))
+        .onHover { hovering = $0 }
+        .help(tooltip)
     }
 
-    private var detail: String? {
-        let claude: String? = switch listener.claude {
-        case .none: nil
-        case .running: "Claude is running"
-        case .finished: "Claude finished"
+    private var label: some View {
+        HStack(spacing: 8) {
+            Text(verbatim: "\(listener.ports[0])")
+                .fontWeight(.semibold).monospacedDigit()
+                .foregroundStyle(listener.isLeftover ? .orange : .primary)
+                .frame(width: 46, alignment: .leading)
+            Text(listener.label).foregroundStyle(.secondary).truncationMode(.middle).layoutPriority(1)
+            if showsName, listener.name != listener.label { Text(listener.name).foregroundStyle(.secondary).opacity(0.7) }
+            Spacer(minLength: 0)
         }
-        let note: String? = switch listener.kind {
-        case .dev: claude
-        case .protected: "App or shared service"
-        case .airPlay: "Turn off in System Settings"
-        }
-        let parts = [listener.project, note].compactMap { $0 }
-        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+        .lineLimit(1)
+        .frame(maxHeight: .infinity)
+        .contentShape(.rect)
     }
 
-    @ViewBuilder private func portLabel(_ port: Int) -> some View {
-        let label = Text(verbatim: "\(port)").fontWeight(.semibold).monospacedDigit()
-        if listener.kind == .dev {
-            Button { NSWorkspace.shared.open(URL(string: "http://localhost:\(port)")!) } label: { label.foregroundStyle(.tint) }
-                .buttonStyle(.plain)
-                .help("Open localhost:\(port)")
-                .accessibilityLabel("Open localhost \(port)")
-        } else {
-            label
-        }
+    private var tooltip: String {
+        var lines = ["\(listener.name) on " + listener.ports.map(String.init).joined(separator: ", ")]
+        if listener.isLeftover { lines.append("Left running by a Claude session that has ended") }
+        if listener.kind == .dev { lines.append("Click to open in browser") }
+        return lines.joined(separator: "\n")
     }
 
     @ViewBuilder private var action: some View {
         if listener.kind == .airPlay {
-            Button("Settings…") {
+            Button {
                 NSWorkspace.shared.open(URL(string: "x-apple.systempreferences:com.apple.AirDrop-Handoff-Settings.extension")!)
-            }
+            } label: { Image(systemName: "gearshape").frame(width: 24, height: 24).contentShape(.rect) }
+                .buttonStyle(.plain).foregroundStyle(.secondary)
+                .help("AirPlay Receiver can only be turned off in System Settings")
+                .accessibilityLabel("Open AirPlay settings")
         } else if model.stopping.contains(listener.id) {
-            ProgressView().controlSize(.small)
+            ProgressView().controlSize(.small).frame(width: 24)
         } else {
             let stuck = model.stuck.contains(listener.id)
-            ConfirmButton(title: stuck ? "Force Stop" : "Stop", confirm: listener.kind == .protected) {
+            ConfirmButton(title: stuck ? "Force Stop" : "Stop", icon: stuck ? nil : "xmark", confirm: listener.kind == .protected) {
                 model.stopListeners([listener])
             }
-            .accessibilityLabel("\(stuck ? "Force stop" : "Stop") \(listener.name)")
+            .help(stuck ? "It ignored a normal stop" : "Stop")
         }
     }
 }
@@ -314,16 +326,30 @@ struct ListenerRow: View {
 /// With `confirm`, the first click asks and the second one acts.
 struct ConfirmButton: View {
     let title: String
+    var icon: String?
     let confirm: Bool
     let action: () -> Void
     @State private var asking = false
+    @State private var hovering = false
 
     var body: some View {
-        Button(asking ? "Sure?" : title) {
+        Button {
             if confirm && !asking { asking = true } else { asking = false; action() }
+        } label: {
+            Group {
+                if let icon, !asking {
+                    Image(systemName: icon).font(.system(size: 11, weight: .semibold)).frame(width: 24, height: 24)
+                        .accessibilityLabel(title)
+                } else {
+                    Text(asking ? "Sure?" : title).font(.callout.weight(.medium)).frame(height: 24).padding(.leading, 8)
+                }
+            }
+            .foregroundStyle(asking ? AnyShapeStyle(.red) : hovering ? AnyShapeStyle(.primary) : AnyShapeStyle(.secondary))
+            .contentShape(.rect)
         }
-        .tint(asking ? .red : nil)
-        .buttonStyle(.bordered)
+        .buttonStyle(.plain)
+        .fixedSize()
+        .onHover { hovering = $0 }
         .task(id: asking) {
             guard asking, (try? await Task.sleep(for: .seconds(3))) != nil else { return }
             asking = false
