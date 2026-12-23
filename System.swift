@@ -12,19 +12,35 @@ struct Proc: Equatable {
 enum ClaudeOrigin { case none, running, finished }
 
 struct Listener: Identifiable {
-    enum Kind { case dev, protected, airPlay }
-    let proc: Proc
+    enum Kind { case dev, container, protected, airPlay }
+    enum Target {
+        case process(Proc)
+        case container(Container)
+    }
+    let target: Target
     let ports: [Int]
     let name: String
     let project: String?
     let kind: Kind
     let claude: ClaudeOrigin
-    var id: pid_t { proc.pid }
+    var id: String {
+        switch target {
+        case .process(let p): "\(p.pid)"
+        case .container(let c): c.id
+        }
+    }
     /// Safe for the "Stop All" sweep: started by a Claude session that is gone, and not a database or VM.
     var isLeftover: Bool { claude == .finished && kind == .dev }
     /// Worth showing by default. Ports from 49152 up are picked at random by tools, not by a dev server's config.
-    var isProjectServer: Bool { kind == .dev && (ports[0] < 49152 || isLeftover) }
-    var label: String { kind == .dev ? project ?? name : name }
+    var isProjectServer: Bool { kind == .container || kind == .dev && (ports[0] < 49152 || isLeftover) }
+    var label: String { kind == .protected || kind == .airPlay ? name : project ?? name }
+}
+
+struct Container {
+    let id: String
+    /// The Docker API socket of the engine running it.
+    let socket: String
+    var engine: String { socket.contains("/.colima/") ? "Colima" : socket.contains("/.orbstack/") ? "OrbStack" : "Docker" }
 }
 
 struct Snapshot {
@@ -36,7 +52,8 @@ struct Snapshot {
 
 // MARK: - Parsing
 
-func run(_ path: String, _ args: [String]) -> String {
+/// Kills the command after `timeout`, so one that hangs can't freeze every later scan.
+func run(_ path: String, _ args: [String], timeout: TimeInterval = 15) -> String {
     let p = Process(), out = Pipe()
     p.executableURL = URL(fileURLWithPath: path)
     p.arguments = args
@@ -44,6 +61,9 @@ func run(_ path: String, _ args: [String]) -> String {
     p.standardOutput = out
     p.standardError = FileHandle.nullDevice
     guard (try? p.run()) != nil else { return "" }
+    let watchdog = DispatchWorkItem { kill(p.processIdentifier, SIGKILL) }
+    DispatchQueue.global().asyncAfter(deadline: .now() + timeout, execute: watchdog)
+    defer { watchdog.cancel() }
     let data = out.fileHandleForReading.readDataToEndOfFile()
     p.waitUntilExit()
     return String(decoding: data, as: UTF8.self)
@@ -177,14 +197,18 @@ func scan() -> Snapshot {
             let exe = executablePath(proc)
             guard let kind = kind(executable: exe, ports: ports) else { continue }
             snapshot.listeners.append(Listener(
-                proc: proc, ports: ports,
+                target: .process(proc), ports: ports,
                 name: kind == .airPlay ? "AirPlay Receiver" : displayName(executable: exe, command: proc.command),
                 project: folders[pid]?.first.flatMap(projectName(cwd:)), kind: kind,
                 claude: claudeOrigin(of: proc, environment: environments[pid]?.command ?? "", procs: procs)))
         }
-        func rank(_ l: Listener) -> Int { l.isLeftover ? 0 : l.kind == .dev ? 1 : 2 }
-        snapshot.listeners.sort { (rank($0), $0.ports[0]) < (rank($1), $1.ports[0]) }
     }
+    let containers = dockerSockets().flatMap { socket in
+        parseContainers(dockerAPI(socket, "/containers/json", timeout: 3).body, socket: socket)
+    }
+    snapshot.listeners = withoutContainerPorts(snapshot.listeners, containers: containers) + containers
+    func rank(_ l: Listener) -> Int { l.isLeftover ? 0 : l.kind == .dev ? 1 : l.kind == .container ? 2 : 3 }
+    snapshot.listeners.sort { (rank($0), $0.ports[0], $0.id) < (rank($1), $1.ports[0], $1.id) }
 
     snapshot.headless = procs.values
         .filter { $0.command.contains("headless") && isHeadlessBrowser(executable: executablePath($0), command: $0.command) }
@@ -194,6 +218,54 @@ func scan() -> Snapshot {
         ((try? FileManager.default.contentsOfDirectory(atPath: root)) ?? []).map { root + "/" + $0 }
     }.filter { isThrowawayProfile($0) && !isInUse($0, commands: commands) }.sorted()
     return snapshot
+}
+
+// MARK: - Docker
+
+/// Docker's own process holds every published port, so containers have to be asked for by API.
+func dockerSockets() -> [String] {
+    let home = NSHomeDirectory(), fm = FileManager.default
+    let colima = ((try? fm.contentsOfDirectory(atPath: home + "/.colima")) ?? []).sorted().map { "\(home)/.colima/\($0)/docker.sock" }
+    let candidates = ["\(home)/.docker/run/docker.sock", "\(home)/.orbstack/run/docker.sock"] + colima + ["/var/run/docker.sock"]
+    var seen: Set<String> = []
+    return candidates.filter(fm.fileExists).map(realPath).filter { seen.insert($0).inserted }
+}
+
+func dockerAPI(_ socket: String, _ path: String, method: String = "GET", timeout: Int) -> (status: Int, body: String) {
+    let out = run("/usr/bin/curl", ["-s", "--max-time", "\(timeout)", "-X", method, "-w", "\n%{http_code}",
+                                    "--unix-socket", socket, "http://localhost" + path], timeout: TimeInterval(timeout + 2))
+    guard let split = out.lastIndex(of: "\n") else { return (0, "") }
+    return (Int(out[out.index(after: split)...]) ?? 0, String(out[..<split]))
+}
+
+/// Running containers that publish a port to this Mac.
+func parseContainers(_ json: String, socket: String) -> [Listener] {
+    struct Item: Decodable {
+        struct Port: Decodable { let PublicPort: Int? }
+        let Id: String
+        let Names: [String]
+        let Labels: [String: String]?
+        let Ports: [Port]
+    }
+    let items = (try? JSONDecoder().decode([Item].self, from: Data(json.utf8))) ?? []
+    return items.compactMap { c in
+        let ports = Set(c.Ports.compactMap(\.PublicPort)).sorted()
+        guard !ports.isEmpty else { return nil }
+        let name = c.Names.first.map { String($0.drop { $0 == "/" }) } ?? String(c.Id.prefix(12))
+        return Listener(target: .container(Container(id: c.Id, socket: socket)), ports: ports,
+                        name: c.Labels?["com.docker.compose.service"] ?? name, project: c.Labels?["com.docker.compose.project"],
+                        kind: .container, claude: .none)
+    }
+}
+
+/// Drops the ports a container accounts for from the shared process forwarding them.
+func withoutContainerPorts(_ listeners: [Listener], containers: [Listener]) -> [Listener] {
+    let published = Set(containers.flatMap(\.ports))
+    return listeners.compactMap { l in
+        guard l.kind == .protected else { return l }
+        let ports = l.ports.filter { !published.contains($0) }
+        return ports.isEmpty ? nil : Listener(target: l.target, ports: ports, name: l.name, project: l.project, kind: l.kind, claude: l.claude)
+    }
 }
 
 // MARK: - Browser profiles
@@ -248,6 +320,17 @@ func stop(_ proc: Proc, signal: Int32 = SIGTERM, wait: TimeInterval = 3) -> Bool
         usleep(100_000)
     }
     return !isAlive(proc)
+}
+
+func stop(_ target: Listener.Target, force: Bool) -> Bool {
+    switch target {
+    case .process(let proc): return stop(proc, signal: force ? SIGKILL : SIGTERM)
+    case .container(let c):
+        // Docker gives it 10s to shut down cleanly. The container and its data are kept, as with `docker stop`.
+        // 304: already stopped, 404: already removed, 409: not running.
+        let status = dockerAPI(c.socket, "/containers/\(c.id)/\(force ? "kill" : "stop")", method: "POST", timeout: 30).status
+        return [204, 304, 404, 409].contains(status)
+    }
 }
 
 /// Stops headless browsers, then deletes their throwaway profiles and the given leftover ones.

@@ -23,7 +23,7 @@ func testServer() -> Never {
 func printScan() -> Never {
     let s = scan()
     for l in s.listeners {
-        print("\(l.ports) \(l.name) | \(l.project ?? "-") | \(l.kind) | claude: \(l.claude) | pid \(l.proc.pid)")
+        print("\(l.ports) \(l.name) | \(l.project ?? "-") | \(l.kind) | claude: \(l.claude) | \(l.id.prefix(12))")
     }
     print("headless: \(s.headless.count), leftover profiles: \(s.profiles.count), \(diskUsage(s.profiles) / 1_000_000) MB")
     s.profiles.forEach { print("  \($0)") }
@@ -56,10 +56,23 @@ func selfTest() -> Never {
     expect(kind(executable: "/usr/bin/ssh", ports: [80]) == .protected && kind(executable: "/usr/libexec/rapportd", ports: [1]) == nil
         && kind(executable: "/opt/homebrew/bin/node", ports: [1]) == .dev, "kinds")
     func shown(_ port: Int, _ kind: Listener.Kind, _ claude: ClaudeOrigin) -> Bool {
-        Listener(proc: p, ports: [port], name: "", project: nil, kind: kind, claude: claude).isProjectServer
+        Listener(target: .process(p), ports: [port], name: "", project: nil, kind: kind, claude: claude).isProjectServer
     }
     expect(shown(3000, .dev, .none) && shown(56755, .dev, .finished) && !shown(56755, .dev, .none) && !shown(53, .protected, .finished),
            "shows only project servers")
+    let containers = parseContainers("""
+        [{"Id":"abc","Names":["/app-db-1"],"Labels":{"com.docker.compose.project":"app","com.docker.compose.service":"db"},
+          "Ports":[{"IP":"0.0.0.0","PrivatePort":5432,"PublicPort":5433,"Type":"tcp"},{"IP":"::","PrivatePort":5432,"PublicPort":5433,"Type":"tcp"}]},
+         {"Id":"def","Names":["/app-web-1"],"Labels":{},"Ports":[{"PrivatePort":8000,"Type":"tcp"}]}]
+        """, socket: "/x/.colima/default/docker.sock")
+    expect(containers.count == 1 && containers[0].ports == [5433] && containers[0].label == "app" && containers[0].name == "db"
+        && containers[0].isProjectServer, "containers with published ports")
+    func docker(_ ports: [Int]) -> Listener {
+        Listener(target: .process(p), ports: ports, name: "Docker", project: nil, kind: .protected, claude: .none)
+    }
+    expect(withoutContainerPorts([docker([5433]), docker([80, 5433])], containers: containers).map(\.ports) == [[80]], "container ports listed once")
+    let started = Date()
+    expect(run("/bin/sleep", ["20"], timeout: 0.5).isEmpty && Date().timeIntervalSince(started) < 5, "hung command is cut off")
     let chrome = "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome"
     expect(isHeadlessBrowser(executable: chrome, command: chrome + " --headless=new"), "headless")
     expect(!isHeadlessBrowser(executable: chrome, command: chrome) && !isHeadlessBrowser(executable: "/bin/zsh", command: "zsh -c chrome --headless")
@@ -83,7 +96,7 @@ func selfTest() -> Never {
     let testPort = Int(String(decoding: out.fileHandleForReading.availableData, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines))!
     let found = scan().listeners.first { $0.ports == [testPort] }
     expect(found?.isLeftover == true, "finds a server left by a finished Claude session")
-    let server = found!.proc
+    guard case .process(let server) = found!.target else { exit(1) }
     expect(stop(Proc(pid: server.pid, ppid: 1, started: "other", command: ""), signal: SIGKILL) && isAlive(server), "reused pid is not signalled")
     expect(!stop(server, wait: 0.5), "reports a server that ignores a polite stop")
     expect(stop(server, signal: SIGKILL), "force stop")

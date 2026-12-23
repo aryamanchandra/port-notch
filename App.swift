@@ -33,9 +33,9 @@ final class Model: ObservableObject {
     }
     @Published var snapshot = Snapshot()
     @Published var profileBytes: Int64 = 0
-    @Published var stopping: Set<pid_t> = []
+    @Published var stopping: Set<String> = []
     /// Processes that ignored a polite stop and need a forced one.
-    @Published var stuck: Set<pid_t> = []
+    @Published var stuck: Set<String> = []
     @Published var clearing = false
     /// The camera notch, when docked at the top of a screen that has one.
     @Published var camera = CGSize.zero
@@ -45,14 +45,19 @@ final class Model: ObservableObject {
     var requestOpen: () -> Void = {}
 
     private var scanning = false
+    private var scanIsStale = false
     private var measured: [String] = []
 
     var visible: [Listener] { showAll ? snapshot.listeners : snapshot.listeners.filter(\.isProjectServer) }
     var leftovers: [Listener] { snapshot.listeners.filter(\.isLeftover) }
     var needsAttention: Bool { !leftovers.isEmpty || !snapshot.headless.isEmpty }
 
-    func refresh() {
-        guard !scanning else { return }
+    /// Pass `changed` after stopping something: a scan already under way may have seen it running, so it's redone.
+    func refresh(changed: Bool = false) {
+        guard !scanning else {
+            if changed { scanIsStale = true }
+            return
+        }
         scanning = true
         let measured = measured
         DispatchQueue.global(qos: .utility).async {
@@ -60,6 +65,10 @@ final class Model: ObservableObject {
             let bytes = s.profiles == measured ? nil : diskUsage(s.profiles)
             DispatchQueue.main.async {
                 self.scanning = false
+                if self.scanIsStale {
+                    self.scanIsStale = false
+                    return self.refresh()
+                }
                 self.snapshot = s
                 self.stuck.formIntersection(s.listeners.map(\.id))
                 if let bytes { self.profileBytes = bytes; self.measured = s.profiles }
@@ -72,11 +81,11 @@ final class Model: ObservableObject {
             let force = stuck.contains(l.id)
             stopping.insert(l.id)
             DispatchQueue.global(qos: .userInitiated).async {
-                let exited = stop(l.proc, signal: force ? SIGKILL : SIGTERM)
+                let exited = stop(l.target, force: force)
                 DispatchQueue.main.async {
                     self.stopping.remove(l.id)
                     if exited { self.snapshot.listeners.removeAll { $0.id == l.id } } else { self.stuck.insert(l.id) }
-                    self.refresh()
+                    self.refresh(changed: true)
                 }
             }
         }
@@ -89,7 +98,7 @@ final class Model: ObservableObject {
             stopAndClear(headless: s.headless, profiles: s.profiles)
             DispatchQueue.main.async {
                 self.clearing = false
-                self.refresh()
+                self.refresh(changed: true)
             }
         }
     }
@@ -193,7 +202,7 @@ struct PanelView: View {
     @ObservedObject var model: Model
 
     var body: some View {
-        let listeners = model.visible, labels = listeners.map(\.label)
+        let listeners = model.visible
         let hasData = !model.snapshot.headless.isEmpty || !model.snapshot.profiles.isEmpty
         VStack(spacing: 4) {
             if listeners.isEmpty {
@@ -202,8 +211,9 @@ struct PanelView: View {
                 ScrollView {
                     VStack(spacing: 0) {
                         ForEach(listeners) { l in
-                            // The process name only matters when two servers share a project.
-                            ListenerRow(model: model, listener: l, showsName: labels.filter { $0 == l.label }.count > 1)
+                            // The process name only matters when different servers share a project.
+                            ListenerRow(model: model, listener: l, showsName: listeners.contains { $0.label == l.label && $0.name != l.name },
+                                        sharesPort: listeners.contains { $0.id != l.id && $0.ports[0] == l.ports[0] })
                         }
                     }
                 }
@@ -261,11 +271,13 @@ struct ListenerRow: View {
     @ObservedObject var model: Model
     let listener: Listener
     let showsName: Bool
+    /// Two Docker engines can publish the same port, so the row says which one it is.
+    let sharesPort: Bool
     @State private var hovering = false
 
     var body: some View {
         HStack(spacing: 0) {
-            if listener.kind == .dev {
+            if listener.isProjectServer || listener.kind == .dev {
                 Button { NSWorkspace.shared.open(URL(string: "http://localhost:\(listener.ports[0])")!) } label: { label }
                     .buttonStyle(.plain)
                     .accessibilityHint("Opens in browser")
@@ -288,7 +300,7 @@ struct ListenerRow: View {
                 .foregroundStyle(listener.isLeftover ? .orange : .primary)
                 .frame(width: 46, alignment: .leading)
             Text(listener.label).foregroundStyle(.secondary).truncationMode(.middle).layoutPriority(1)
-            if showsName, listener.name != listener.label { Text(listener.name).foregroundStyle(.secondary).opacity(0.7) }
+            if let suffix { Text(suffix).foregroundStyle(.secondary).opacity(0.7) }
             Spacer(minLength: 0)
         }
         .lineLimit(1)
@@ -296,10 +308,17 @@ struct ListenerRow: View {
         .contentShape(.rect)
     }
 
+    private var suffix: String? {
+        var parts = showsName && listener.name != listener.label ? [listener.name] : []
+        if sharesPort, case .container(let c) = listener.target { parts.append(c.engine) }
+        return parts.isEmpty ? nil : parts.joined(separator: " · ")
+    }
+
     private var tooltip: String {
         var lines = ["\(listener.name) on " + listener.ports.map(String.init).joined(separator: ", ")]
         if listener.isLeftover { lines.append("Left running by a Claude session that has ended") }
-        if listener.kind == .dev { lines.append("Click to open in browser") }
+        if case .container(let c) = listener.target { lines.append("\(c.engine) container") }
+        if listener.isProjectServer || listener.kind == .dev { lines.append("Click to open in browser") }
         return lines.joined(separator: "\n")
     }
 
