@@ -103,6 +103,10 @@ func selfTest() -> Never {
         && !isHeadlessBrowser(executable: chrome, command: chrome + " --type=gpu --headless"), "not headless")
     expect(userDataDir("x --headless --user-data-dir=/tmp/a b --foo") == "/tmp/a b", "profile path")
     expect(!isThrowawayProfile(NSHomeDirectory() + "/Library/Application Support/Google/Chrome"), "real profile is never throwaway")
+    let commands = (0..<800).map { "/bin/tool \($0) " + String(repeating: "--flag=value ", count: 80) }, checking = Date()
+    expect(isInUse("/tmp/profile-x", commands: commands + ["chrome --user-data-dir=/tmp/profile-x"]), "profile named by a command")
+    expect(!(0..<400).contains { isInUse("/tmp/profile-\($0)", commands: commands) } && Date().timeIntervalSince(checking) < 3,
+           "hundreds of profiles are checked quickly")
 
     func spawn(_ path: String, _ args: [String], env: [String: String]) -> Pipe {
         let c = Process(), out = Pipe()

@@ -291,7 +291,8 @@ func isThrowawayProfile(_ path: String) -> Bool {
 
 func isInUse(_ profile: String, commands: [String]) -> Bool {
     let name = (profile as NSString).lastPathComponent
-    if commands.contains(where: { $0.contains(name) }) { return true }
+    // strstr, because String.contains took over 10s with a few hundred leftover profiles.
+    if commands.contains(where: { strstr($0, name) != nil }) { return true }
     // Chrome links SingletonLock to "<host>-<pid>" while it has the profile open.
     guard let lock = try? FileManager.default.destinationOfSymbolicLink(atPath: profile + "/SingletonLock"),
           let pid = lock.split(separator: "-").last.flatMap({ pid_t($0) }) else { return false }

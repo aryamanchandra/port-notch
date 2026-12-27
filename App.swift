@@ -89,6 +89,7 @@ final class Model: ObservableObject {
 
     private var scanning = false
     private var scanIsStale = false
+    private var measuring = false
     private var measured: [String] = []
 
     var visible: [Listener] { showAll ? snapshot.listeners : snapshot.listeners.filter(\.isProjectServer) }
@@ -103,10 +104,8 @@ final class Model: ObservableObject {
             return
         }
         scanning = true
-        let measured = measured
         DispatchQueue.global(qos: .utility).async {
             let s = scan()
-            let bytes = s.profiles == measured ? nil : diskUsage(s.profiles)
             DispatchQueue.main.async {
                 self.scanning = false
                 if self.scanIsStale {
@@ -115,7 +114,21 @@ final class Model: ObservableObject {
                 }
                 self.snapshot = s
                 self.stuck.formIntersection(s.listeners.map(\.id))
-                if let bytes { self.profileBytes = bytes; self.measured = s.profiles }
+                self.measure(s.profiles)
+            }
+        }
+    }
+
+    /// Separate from the scan, so sizing hundreds of profiles doesn't hold up the list of servers.
+    private func measure(_ profiles: [String]) {
+        guard !measuring, profiles != measured else { return }
+        measuring = true
+        DispatchQueue.global(qos: .utility).async {
+            let bytes = diskUsage(profiles)
+            DispatchQueue.main.async {
+                self.measuring = false
+                self.profileBytes = bytes
+                self.measured = profiles
             }
         }
     }
