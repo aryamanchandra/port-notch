@@ -4,7 +4,7 @@ See the dev servers and Docker containers running on your Mac, by port and proje
 
 It's a small black notch on the edge of your screen. Move the pointer to it and it opens.
 
-<img src="docs/left.png" width="600" alt="Port Notch open on the left edge of the screen, listing six servers by port and project">
+<img src="docs/demo.gif" width="600" alt="The notch opens on the left edge of the screen, listing six servers by port and project. Stop All stops two Claude leftovers, then × stops one more.">
 
 [Download for macOS 14 or later](https://apps.aryamanchandra.com/port-notch), for Apple silicon and Intel.
 
